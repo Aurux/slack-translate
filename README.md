@@ -1,26 +1,23 @@
 # slack-translate
 
-Shows an English translation under every Russian message in the Slack desktop
-app (Flatpak, Linux). No clicking needed. Slack's own files are not modified.
+Shows English translations of Russian messages in the Slack desktop app
+(Flatpak, Linux). No clicking needed. Slack's own files are not modified.
 
 ```
+slack_translate.py starts Slack with --remote-debugging-pipe (no network port)
+
 Slack page (inject.js)                     slack_translate.py
   MutationObserver finds Cyrillic text
-  __translate({id, text})  ----- CDP ----> cache / Google Translate
-  shows "[EN] ..." under it <------------- Runtime.evaluate(deliver)
+  __translate({id, text})  -- CDP pipe --> disk cache / DeepL
+  shows "[EN] ..." in its place <--------- Runtime.evaluate(deliver)
 ```
 
 ## Setup
 
-Requires Python 3.11+, `httpx` and `websockets`, and Slack from Flathub
-(`com.slack.Slack`).
+Requires Python 3.11+, `httpx` and `websockets`, Slack from Flathub
+(`com.slack.Slack`), and a DeepL API key (the Free plan is enough).
 
-1. Quit Slack fully, including the tray icon (`flatpak kill com.slack.Slack`).
-2. Start Slack with the debug port: `./slack-with-translate.sh`
-3. **First time only:** sign in to your workspaces. Slack 4.53+ refuses remote
-   debugging on its default profile, so this Slack uses its own profile at
-   `~/.var/app/com.slack.Slack/config/Slack-translate`.
-4. Put your DeepL API key where the translator can read it, without it
+1. Put your DeepL API key where the translator can read it, without it
    showing on screen or in shell history:
 
    ```sh
@@ -28,29 +25,45 @@ Requires Python 3.11+, `httpx` and `websockets`, and Slack from Flathub
    read -rsp 'DeepL key: ' k && printf 'DEEPL_AUTH_KEY=%s\n' "$k" > ~/.config/slack-translate/env && chmod 600 ~/.config/slack-translate/env; unset k; echo
    ```
 
-   To run it by hand instead of as a service: `set -a; . ~/.config/slack-translate/env; set +a`
-5. Start the translator: `./slack_translate.py`. It can start before or after
-   Slack, and it reconnects whenever Slack restarts or reloads.
+2. Make the normal Slack icon, `slack://` links and login autostart go through
+   the translator:
 
-To run it every day:
+   ```sh
+   mkdir -p ~/.local/share/applications ~/.config/autostart
+   cp contrib/com.slack.Slack.desktop ~/.local/share/applications/
+   cp contrib/com.slack.Slack.desktop ~/.config/autostart/
+   xdg-mime default com.slack.Slack.desktop x-scheme-handler/slack
+   ```
 
-```sh
-mkdir -p ~/.config/systemd/user ~/.local/share/applications
-cp contrib/slack-translate.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now slack-translate
-# Make the normal Slack icon, slack:// links and login autostart use the launcher
-cp contrib/com.slack.Slack.desktop ~/.local/share/applications/
-cp contrib/com.slack.Slack.desktop ~/.config/autostart/
-xdg-mime default com.slack.Slack.desktop x-scheme-handler/slack
-```
+   Both entries point at this folder (`~/Projects/slack_translate`). Edit the
+   `Exec=` line if you keep it somewhere else.
+
+3. Quit Slack fully, including the tray icon (`flatpak kill com.slack.Slack`),
+   then start it from the app menu as usual.
+4. **First time only:** sign in to your workspaces. Slack refuses debugging on
+   its default profile, so the translated Slack has its own profile at
+   `~/.var/app/com.slack.Slack/config/Slack-translate`. Your normal profile is
+   left as it was.
 
 The copy in `~/.local/share/applications` takes priority over the Flatpak's
 entry and survives Slack updates. To go back to stock Slack, delete both copies
 (the original autostart entry is saved in `backup/`).
 
 If you toggle Slack's own "Launch at login" setting, Slack rewrites
-`~/.config/autostart/com.slack.Slack.desktop` to start without the debug port.
-Copy the file from `contrib/` back if that happens.
+`~/.config/autostart/com.slack.Slack.desktop` to start Slack directly. Copy
+the file from `contrib/` back if that happens.
+
+## How it runs
+
+- The launcher (`slack-with-translate.sh`) starts the translator, and the
+  translator starts Slack. They share a private pipe, and **when one exits the
+  other does too**: quitting Slack stops the translator, and if the translator
+  crashes Slack closes. Start Slack again from the app menu.
+- If Slack is already running, launching again (or opening a `slack://` link)
+  just hands the link to the running Slack.
+- Logs: `journalctl --user -t slack-translate`. They show connections and
+  errors, never message text.
+- After changing `config.toml` or the code, quit and restart Slack.
 
 ## Use
 
@@ -59,36 +72,50 @@ Copy the file from `contrib/` back if that happens.
   Everything else is left alone.
 - **Ctrl+Alt+T** shows or hides all translations. Originals come back while
   translations are hidden.
-- `position` and `collapse_original` in `config.toml` change the layout:
-  translation above or below the original, and whether the original is collapsed.
-- If a translation fails, an italic "translation failed" marker appears. Hover
-  it to see why.
-- Code blocks, inline code, links, @mentions, #channels and emoji are swapped
-  for placeholders before translation and put back unchanged.
+- Links, @mentions, #channels, code and emoji in a translation are copies of
+  Slack's own, so they look and work the same.
+- If a translation fails, an italic "translation failed" marker appears (hover
+  it to see why) and it is retried after 2 minutes. While DeepL or Google is
+  rate-limiting, translations pause and resume by themselves.
 
-Settings are in `config.toml`: label, toggle key, channels to skip (by
-channel ID), concurrency and the debug port.
+Settings are in `config.toml`: backend, label, layout (`position`,
+`collapse_original`), disk cache, channels to skip (by channel ID), toggle key
+and the Slack command and profile.
 
-## Privacy and security — read this
+## Privacy and security
 
 - **Where message text goes:** the text of every message containing Cyrillic
   (with code, links and mentions removed) is sent to the configured backend:
   the **DeepL API** (default), or Google's **unofficial**
-  `translate.googleapis.com` endpoint. The Google endpoint is undocumented, and
-  Google blocks it for "unusual traffic" after bursts of requests. Nothing is
-  sent for messages with no Cyrillic.
-- **The debug port gives full control of your Slack session.** While Slack
-  runs with `--remote-debugging-port`, **any program running as your user on
-  this machine** can connect to 127.0.0.1:9222 and read every message, act as
-  you in Slack, and read your session tokens. Only run it this way on a machine
-  you trust. The port is bound to 127.0.0.1 only. Never change that, and never
-  forward the port.
+  `translate.googleapis.com` endpoint (no key, but Google blocks it for
+  "unusual traffic" after bursts of requests). Nothing is sent for messages
+  with no Cyrillic.
+- **Debug access to Slack:** the translator controls Slack through
+  `--remote-debugging-pipe`, which only it can use. **No network port is
+  opened**, so other programs, sandboxed apps and other users on the machine
+  cannot reach the Slack session through it. (Malware already running as you
+  can still read Slack's files directly; this does not change that.)
+- **Disk cache:** English translations are kept in
+  `~/.cache/slack-translate/cache.sqlite` (owner-only, up to about 1 GB, least
+  recently used dropped first) so restarts don't use API characters again. The
+  Russian source text is stored only as a SHA-256 hash. Delete the folder to
+  clear it, or set `disk_cache = false`.
 - The translator does not read, log or store Slack tokens, cookies or local
-  storage. Message text is never logged. Translations are cached in memory only
-  and are lost when it exits.
+  storage. Message text is never logged. The DeepL key is read from the
+  environment and never sent anywhere but DeepL.
 
-## When Slack changes
+## Development
+
+`./slack_translate.py --debug-port` uses a localhost debug port instead of the
+pipe. It starts Slack with the port if it isn't running, and Slack keeps
+running when the translator exits, so you can restart the translator after
+each change without restarting Slack. Load the DeepL key first:
+`set -a; . ~/.config/slack-translate/env; set +a`.
+
+**While the port is open, any local program can take full control of your
+Slack session** (read every message, act as you, read session tokens). It is
+bound to 127.0.0.1 only; never change that or forward the port. Quit Slack and
+start it normally when you're done.
 
 Slack's DOM selectors all live in the `SEL` object at the top of `inject.js`.
-To inspect the live page, open `http://127.0.0.1:9222` in Chromium (or
-`chrome://inspect`) while Slack runs with the debug port.
+To inspect the live page in port mode, open `chrome://inspect` in Chromium.

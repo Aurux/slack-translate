@@ -1,6 +1,11 @@
 # slack-translate configuration
 
-# Debug port Slack was started with. Must stay bound to 127.0.0.1.
+# How to start Slack, and the separate profile it uses. Slack refuses
+# debugging on its default profile, so this one needs its own sign-in.
+slack_command = ["flatpak", "run", "com.slack.Slack"]
+profile_dir = "~/.var/app/com.slack.Slack/config/Slack-translate"
+
+# Only used with --debug-port (development). Always bound to 127.0.0.1.
 port = 9222
 
 source = "ru"

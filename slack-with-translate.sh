@@ -1,21 +1,25 @@
 #!/bin/bash
-# Start Slack (Flatpak) with its own profile and the debug port on 127.0.0.1.
-# The translator (slack_translate.py or the systemd user service) attaches to it.
+# Start Slack with translation: used by the Slack menu entry, slack:// links
+# and login autostart. The translator starts Slack itself and talks to it over
+# a private pipe (no debug port), so it lives exactly as long as Slack does.
+# If Slack is already running, the translator passes any link to it and exits.
 #
-# Slack 4.53+ refuses remote debugging on the default profile, so this uses a
-# separate one. Sign in to it once; it stays signed in.
+# It runs as a transient systemd user unit so its log goes to the journal:
+#   journalctl --user -t slack-translate
 set -euo pipefail
-PORT="${SLACK_TRANSLATE_PORT:-9222}"
-PROFILE="$HOME/.var/app/com.slack.Slack/config/Slack-translate"
-mkdir -p "$PROFILE"
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ENV_FILE="$HOME/.config/slack-translate/env"
 
-if pgrep -f 'com.slack.Slack' >/dev/null && ! curl -sf "http://127.0.0.1:$PORT/json/version" >/dev/null; then
-  echo "Slack is already running without the debug port. Quit it (tray icon too) and run this again," >&2
-  echo "or: flatpak kill com.slack.Slack" >&2
-  exit 1
+if command -v systemd-run >/dev/null; then
+  setenv=()
+  for v in WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS; do
+    [ -n "${!v:-}" ] && setenv+=(-E "$v")
+  done
+  exec systemd-run --user --collect --quiet \
+    -p SyslogIdentifier=slack-translate -p "EnvironmentFile=-$ENV_FILE" "${setenv[@]}" \
+    /usr/bin/python3 "$DIR/slack_translate.py" "$@"
 fi
 
-exec flatpak run com.slack.Slack \
-  --user-data-dir="$PROFILE" \
-  --remote-debugging-port="$PORT" \
-  --remote-debugging-address=127.0.0.1 "$@"
+# No systemd: run directly.
+if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+exec /usr/bin/python3 "$DIR/slack_translate.py" "$@"
