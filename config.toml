@@ -1,0 +1,44 @@
+# slack-translate configuration
+
+# Debug port Slack was started with. Must stay bound to 127.0.0.1.
+port = 9222
+
+source = "ru"
+target = "en"
+
+# "deepl": DeepL API, key from the DEEPL_AUTH_KEY environment variable
+#          (for the service: ~/.config/slack-translate/env).
+# "google": unofficial translate.googleapis.com endpoint, no key, but Google
+#          blocks it for "unusual traffic" after bursts of requests.
+# Message text containing Cyrillic is sent to whichever you choose.
+backend = "deepl"
+
+# Shown in front of every translation.
+label = "[EN]"
+
+# "above" (translation first, original under it) or "below".
+position = "above"
+
+# Hide the Russian original behind a "show original" toggle in each
+# translation. Failed translations always show the original.
+collapse_original = true
+
+# Channel IDs to leave untranslated (the C…/D…/G… part of the channel URL).
+skip_channels = []
+
+# Keep translations on disk so Slack restarts don't use API characters again.
+# Stores the English translations (not the Russian originals) in a file only
+# you can read. Least recently used entries are dropped past the size limit.
+disk_cache = true
+disk_cache_path = "~/.cache/slack-translate/cache.sqlite"
+disk_cache_max_mb = 1024
+
+# Max translation requests in flight at once.
+max_concurrency = 2
+
+# Show/hide all translations.
+[toggle_key]
+ctrl = true
+alt = true
+shift = false
+key = "t"

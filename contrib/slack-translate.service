@@ -1,0 +1,13 @@
+[Unit]
+Description=Translate Russian messages in the Slack desktop app
+After=graphical-session.target
+
+[Service]
+# DEEPL_AUTH_KEY=... (chmod 600). Optional, so the Google backend works without it.
+EnvironmentFile=-%h/.config/slack-translate/env
+ExecStart=/usr/bin/python3 %h/Projects/slack_translate/slack_translate.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
