@@ -471,6 +471,7 @@ def build_script(cfg) -> str:
         "label": cfg["label"],
         "position": cfg["position"],
         "collapseOriginal": bool(cfg["collapse_original"]),
+        "translateCode": bool(cfg["translate_code"]),
         "skipChannels": list(cfg.get("skip_channels", [])),
         "toggleKey": cfg["toggle_key"],
     }
@@ -620,7 +621,7 @@ def load_config(path: Path) -> dict:
         "profile_dir": "~/.var/app/com.slack.Slack/config/Slack-translate",
         "port": 9222, "source": "ru", "target": "en", "backend": "google",
         "label": "[EN]", "position": "above",
-        "collapse_original": True,
+        "collapse_original": True, "translate_code": True,
         "disk_cache": False, "disk_cache_path": "~/.cache/slack-translate/cache.sqlite",
         "disk_cache_max_mb": 1024, "skip_channels": [], "max_concurrency": 2,
         "toggle_key": {"ctrl": True, "alt": True, "shift": False, "key": "t"},

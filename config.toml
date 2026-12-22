@@ -28,6 +28,11 @@ position = "above"
 # translation. Failed translations always show the original.
 collapse_original = true
 
+# Translate code blocks and inline code that contain Cyrillic (people often
+# quote prose in them). They keep their code styling. Code without Cyrillic is
+# never translated. Set to false if you share real code with Russian comments.
+translate_code = true
+
 # Channel IDs to leave untranslated (the C…/D…/G… part of the channel URL).
 skip_channels = []
 

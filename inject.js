@@ -54,7 +54,13 @@
   }
 
   // Text of a message with the "keep" parts replaced by ⟦n⟧ placeholders.
-  // Returns null if there is nothing Russian to translate.
+  // Code (blocks or inline) that contains Cyrillic is translated on its own,
+  // as a separate text, when config.translateCode is on: people often quote
+  // prose in code blocks. Returns null if there is nothing Russian.
+  //   prose:  the message text with placeholders
+  //   kept:   [{node, text}], text set when that code is to be translated
+  //   texts:  every text that needs a translation (prose and/or code)
+  //   key:    identifies this exact content, for "is the box up to date"
   function extract(el) {
     const clone = el.cloneNode(true);
     clone.querySelectorAll("[" + MARK + "]," + SEL.ignore).forEach((n) => n.remove());
@@ -66,14 +72,23 @@
       // Keep the node itself: the translation shows a copy of it, so links stay
       // clickable and mentions, code and emoji keep Slack's styling.
       const token = "\u27E6" + kept.length + "\u27E7";
-      kept.push(n);
+      let text = null;
+      if (config.translateCode && n.matches("pre, code")) {
+        const t = textWithBreaks(n).trim();
+        if (CYRILLIC.test(t)) text = t;
+      }
+      kept.push({ node: n, text });
       const isBlock = n.tagName === "PRE";
       n.replaceWith(document.createTextNode(isBlock ? "\n" + token + "\n" : token));
     });
     // innerText keeps line breaks; the clone is detached, so walk it instead.
     const prose = textWithBreaks(clone).replace(/\n{3,}/g, "\n\n").trim();
-    if (!CYRILLIC.test(prose.replace(/\u27E6\d+\u27E7/g, ""))) return null;
-    return { prose, kept };
+    const proseRussian = CYRILLIC.test(prose.replace(/\u27E6\d+\u27E7/g, ""));
+    const texts = [];
+    if (proseRussian) texts.push(prose);
+    kept.forEach((k) => { if (k.text) texts.push(k.text); });
+    if (!texts.length) return null;
+    return { prose, proseRussian, kept, texts, key: [prose, ...texts].join("\u241E") };
   }
 
   function textWithBreaks(node) {
@@ -95,10 +110,13 @@
 
   // Copy of a kept Slack node (from the detached clone made in extract).
   // Slack rendered and sanitised it; no HTML strings are parsed here.
-  function copyKept(n) {
-    const c = n.cloneNode(true);
+  // For code that was translated, the copy keeps Slack's code styling but
+  // holds the translation (set with textContent, never parsed as HTML).
+  function copyKept(k) {
+    const c = k.node.cloneNode(true);
     c.removeAttribute("id");
     c.querySelectorAll("[id]").forEach((x) => x.removeAttribute("id"));
+    if (k.text) c.textContent = cache.get(k.text).text;
     return c;
   }
 
@@ -109,15 +127,15 @@
     let last = 0;
     let m;
     while ((m = re.exec(translated))) {
-      const node = kept[+m[1]];
+      const k = kept[+m[1]];
       let before = translated.slice(last, m.index);
       last = re.lastIndex;
-      if (node && node.tagName === "PRE") {
+      if (k && k.node.tagName === "PRE") {
         // A code block is a block already: drop the line breaks around it.
         before = before.replace(/\n$/, "");
         if (translated[last] === "\n") last++;
       }
-      frag.append(before, node ? copyKept(node) : m[0]);
+      frag.append(before, k ? copyKept(k) : m[0]);
     }
     frag.append(translated.slice(last));
     return frag;
@@ -171,7 +189,11 @@
     return t;
   }
 
-  function render(el, src, result, kept) {
+  // Every text of ex has a cached result. Shows the first error, if any.
+  function render(el, ex) {
+    const src = ex.key;
+    const failed = ex.texts.map((t) => cache.get(t)).find((r) => r.error);
+    const result = failed || { text: ex.proseRussian ? cache.get(ex.prose).text : ex.prose };
     const old = existingFor(el);
     if (old) old.remove();
     const box = document.createElement("div");
@@ -197,7 +219,7 @@
       msg.title = result.error;
       section.appendChild(msg);
     } else {
-      section.appendChild(restore(result.text, kept));
+      section.appendChild(restore(result.text, ex.kept));
       if (config.collapseOriginal) section.appendChild(makeToggle(box, src));
     }
     box.appendChild(section);
@@ -213,29 +235,39 @@
       const ex = extract(el);
       const old = existingFor(el);
       if (!ex) { if (old) old.remove(); applyOriginal(el); return; }
-      let hit = cache.get(ex.prose);
-      if (hit && hit.error && Date.now() - hit.at > RETRY_FAILED_MS) {
-        cache.delete(ex.prose); // retry failed translations after a while
-        hit = null;
-      }
-      if (old && old.dataset.stSrc === ex.prose && hit) { applyOriginal(el); return; } // up to date
-      if (hit) { render(el, ex.prose, hit, ex.kept); applyOriginal(el); return; }
-      // Message was edited: drop the stale translation and show the original
-      // until the new one arrives.
+      const done = ex.texts.every(cached);
+      if (old && old.dataset.stSrc === ex.key && done) { applyOriginal(el); return; } // up to date
+      if (done) { render(el, ex); applyOriginal(el); return; }
+      // New, or edited: drop any stale translation and show the original
+      // until all parts are translated.
       if (old) old.remove();
       applyOriginal(el);
-      if (inFlight.has(ex.prose)) return;
-      inFlight.add(ex.prose);
-      const id = nextId++;
-      pending.set(id, ex.prose);
-      try {
-        window.__translate(JSON.stringify({ id, text: ex.prose }));
-      } catch (e) {
-        // Binding not there (Python side gone). Forget it; retry on next scan.
-        inFlight.delete(ex.prose);
-        pending.delete(id);
-      }
+      ex.texts.forEach((t) => { if (!cached(t)) request(t); });
     });
+  }
+
+  // Is there a usable result for text? Failed results expire, to be retried.
+  function cached(text) {
+    const hit = cache.get(text);
+    if (hit && hit.error && Date.now() - hit.at > RETRY_FAILED_MS) {
+      cache.delete(text);
+      return false;
+    }
+    return !!hit;
+  }
+
+  function request(text) {
+    if (inFlight.has(text)) return;
+    inFlight.add(text);
+    const id = nextId++;
+    pending.set(id, text);
+    try {
+      window.__translate(JSON.stringify({ id, text }));
+    } catch (e) {
+      // Binding not there (Python side gone). Forget it; retry on next scan.
+      inFlight.delete(text);
+      pending.delete(id);
+    }
   }
 
   // Called by the Python side with {id, text} or {id, error}.
