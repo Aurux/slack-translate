@@ -10,9 +10,10 @@
 
   // All Slack DOM selectors live here: Slack changes them between releases.
   const SEL = {
-    messageText: '[data-qa="message-text"]',
+    // Message text, and the text of a shared/forwarded message card.
+    messageText: '[data-qa="message-text"], [data-qa="message_attachment_slack_msg_text"]',
     // Not part of the message itself; dropped before translating.
-    ignore: ".c-message__edited_label",
+    ignore: ".c-message__edited_label, .c-rich_text_expand_button",
     // Parts of a message that must stay unchanged; swapped for placeholders.
     keep: [
       "pre",
