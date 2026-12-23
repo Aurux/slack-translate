@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Translate Russian Slack messages in the desktop app, over the Chrome DevTools Protocol.
+"""Translate Slack messages (Russian to English, or English to Russian) in the
+desktop app, over the Chrome DevTools Protocol. Linux and macOS.
 
 Starts Slack with --remote-debugging-pipe (no network port), injects inject.js
 into its pages, and answers the page's translation requests. Exits when Slack
@@ -15,10 +16,13 @@ import hashlib
 import itertools
 import json
 import logging
+import logging.handlers
 import os
 import random
+import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import tomllib
 from collections import OrderedDict
@@ -29,6 +33,9 @@ import websockets
 
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("slack-translate")
+IS_MAC = sys.platform == "darwin"
+USER_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "slack-translate"
+MAC_SLACK_APP = "/Applications/Slack.app"
 
 
 # ---------------------------------------------------------------- disk cache
@@ -37,8 +44,8 @@ log = logging.getLogger("slack-translate")
 class DiskCache:
     """Persistent translation cache in SQLite, evicting least recently used.
 
-    Keyed by a SHA-256 of (backend, languages, source text), so the Russian
-    source is not stored; the English translations are. The file is created
+    Keyed by a SHA-256 of (backend, languages, source text), so the source
+    text is not stored; the translations are. The file is created
     readable by the owner only. Size is measured as stored payload bytes, so
     the file itself can run somewhat larger than max_bytes.
     """
@@ -133,6 +140,10 @@ class RateLimited(TranslateError):
     pass
 
 
+class QuotaExceeded(TranslateError):
+    pass
+
+
 class DeepLBackend:
     """DeepL API (Free or Pro). Key from the DEEPL_AUTH_KEY environment variable."""
 
@@ -144,7 +155,7 @@ class DeepLBackend:
         if not key:
             raise SystemExit(
                 "backend 'deepl' needs the DEEPL_AUTH_KEY environment variable "
-                "(see ~/.config/slack-translate/env in the README)"
+                "(run install.sh again, or see ~/.config/slack-translate/env in the README)"
             )
         return key
 
@@ -170,7 +181,7 @@ class DeepLBackend:
         if r.status_code in (429, 529):
             raise RateLimited("rate limited by DeepL")
         if r.status_code == 456:
-            raise TranslateError("DeepL monthly quota used up")
+            raise QuotaExceeded("DeepL monthly quota used up")
         if r.status_code in (401, 403):
             raise TranslateError("DeepL rejected the API key")
         if r.status_code != 200:
@@ -194,9 +205,13 @@ class Translator:
 
     MIN_INTERVAL = 0.3  # seconds between request starts
     COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
+    QUOTA_RECHECK = 3600.0  # while on the fallback, try the main backend this often
 
-    def __init__(self, backend, source, target, max_concurrency, cache_size=5000, disk=None):
+    def __init__(self, backend, source, target, max_concurrency, cache_size=5000, disk=None,
+                 fallback=None):
         self.backend = backend
+        self.fallback = fallback  # used while the main backend's quota is used up
+        self.primary_off_until = 0.0
         self.disk = disk
         self.source = source
         self.target = target
@@ -209,27 +224,36 @@ class Translator:
         self.cache_size = cache_size
         self.inflight: dict[str, asyncio.Future] = {}
 
-    def _key(self, text: str) -> str:
-        raw = "\0".join((self.backend.name, self.source, self.target, text))
+    def _key(self, backend, text: str) -> str:
+        raw = "\0".join((backend.name, self.source, self.target, text))
         return hashlib.sha256(raw.encode()).hexdigest()
 
+    def _cached(self, text: str) -> str | None:
+        """A translation from the main backend, else from the fallback."""
+        for backend in filter(None, (self.backend, self.fallback)):
+            key = self._key(backend, text)
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+            if self.disk and (result := self.disk.get(key)) is not None:
+                self._remember(key, result)
+                return result
+        return None
+
     async def translate(self, text: str) -> str:
-        key = self._key(text)
-        if key in self.cache:
-            self.cache.move_to_end(key)
-            return self.cache[key]
-        if self.disk and (result := self.disk.get(key)) is not None:
-            self._remember(key, result)
+        if (result := self._cached(text)) is not None:
             return result
+        key = self._key(self.backend, text)
         if key in self.inflight:  # same text requested twice (e.g. two pages)
             return await asyncio.shield(self.inflight[key])
         fut = asyncio.get_running_loop().create_future()
         self.inflight[key] = fut
         try:
-            result = await self._translate_uncached(text)
-            self._remember(key, result)
+            result, used = await self._translate_uncached(text)
+            done_key = self._key(used, text)
+            self._remember(done_key, result)
             if self.disk:
-                self.disk.put(key, result)
+                self.disk.put(done_key, result)
             fut.set_result(result)
             return result
         except Exception as e:
@@ -261,15 +285,34 @@ class Translator:
         log.warning("rate limited by the backend; pausing all requests for %.0fs", self.cooldown)
         self.cooldown = min(self.cooldown * 2, self.COOLDOWN_MAX)
 
-    async def _translate_uncached(self, text: str) -> str:
+    def _pick_backend(self):
+        if self.fallback and self._now() < self.primary_off_until:
+            return self.fallback
+        return self.backend
+
+    async def _translate_uncached(self, text: str):
+        """Returns (translation, the backend that made it)."""
         net_errors = 0
         while True:
             async with self.sem:
                 await self._wait_turn()
+                backend = self._pick_backend()
                 try:
-                    result = await self.backend.translate(text, self.source, self.target)
+                    result = await backend.translate(text, self.source, self.target)
                     self.cooldown = self.COOLDOWN_START
-                    return result
+                    if backend is self.backend and self.primary_off_until:
+                        self.primary_off_until = 0.0
+                        log.info("%s works again; using it instead of %s",
+                                 self.backend.name, self.fallback.name)
+                    return result, backend
+                except QuotaExceeded:
+                    if not self.fallback or backend is self.fallback:
+                        raise
+                    if self._now() >= self.primary_off_until:
+                        log.warning("%s quota used up; using %s, trying %s again hourly",
+                                    self.backend.name, self.fallback.name, self.backend.name)
+                    self.primary_off_until = self._now() + self.QUOTA_RECHECK
+                    continue  # straight on to the fallback
                 except RateLimited:
                     self._rate_limited()  # then loop: waits out the block
                 except httpx.HTTPError as e:
@@ -464,14 +507,26 @@ class SlackAttacher:
             pass  # page reloaded or went away; it will ask again
 
 
+UI_TEXT = {
+    "en": {"showOriginal": "show original \u25B8", "hideOriginal": "hide original \u25BE"},
+    "ru": {"showOriginal": "\u043f\u043e\u043a\u0430\u0437\u0430\u0442\u044c \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b \u25B8",
+           "hideOriginal": "\u0441\u043a\u0440\u044b\u0442\u044c \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b \u25BE"},
+}
+
+
 def build_script(cfg) -> str:
     js = (HERE / "inject.js").read_text()
+    latin = cfg["source"] == "en"
     page_cfg = {
         "enabled": True,
+        "sourceScript": "latin" if latin else "cyrillic",
+        "text": UI_TEXT[cfg["target"]],
         "label": cfg["label"],
         "position": cfg["position"],
         "collapseOriginal": bool(cfg["collapse_original"]),
-        "translateCode": bool(cfg["translate_code"]),
+        # Code is almost all Latin letters: translating it from English would
+        # mangle every snippet, so code is only ever translated from Russian.
+        "translateCode": bool(cfg["translate_code"]) and not latin,
         "skipChannels": list(cfg.get("skip_channels", [])),
         "toggleKey": cfg["toggle_key"],
     }
@@ -480,11 +535,15 @@ def build_script(cfg) -> str:
 
 def make_translator(cfg, client: httpx.AsyncClient) -> "Translator":
     backend = BACKENDS[cfg["backend"]](client)
+    fallback = None
+    if cfg["fallback"] and cfg["fallback"] != cfg["backend"]:
+        fallback = BACKENDS[cfg["fallback"]](client)
     disk = None
     if cfg["disk_cache"]:
         path = Path(os.path.expanduser(cfg["disk_cache_path"]))
         disk = DiskCache(path, int(float(cfg["disk_cache_max_mb"]) * 1024 * 1024))
-    return Translator(backend, cfg["source"], cfg["target"], int(cfg["max_concurrency"]), disk=disk)
+    return Translator(backend, cfg["source"], cfg["target"], int(cfg["max_concurrency"]),
+                      disk=disk, fallback=fallback)
 
 
 # --------------------------------------------------------------- launching Slack
@@ -495,7 +554,9 @@ def profile_dir(cfg) -> str:
 
 
 def slack_running(profile: str) -> bool:
-    """Is a Slack using our profile already running? (Linux: scans /proc.)"""
+    """Is a Slack using our profile already running?"""
+    if IS_MAC:
+        return any(f"--user-data-dir={profile}" in a for a in mac_slack_processes())
     flag = f"--user-data-dir={profile}".encode()
     for pid in os.listdir("/proc"):
         if not pid.isdigit() or int(pid) == os.getpid():
@@ -509,11 +570,50 @@ def slack_running(profile: str) -> bool:
     return False
 
 
+def mac_slack_processes() -> list[str]:
+    """Command lines of running Slack main processes (macOS)."""
+    exe = f"{MAC_SLACK_APP}/Contents/MacOS/Slack"
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True,
+                             text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line for line in out.splitlines() if line.startswith(exe)]
+
+
+def mac_notify(title: str, text: str):
+    # Both strings are passed as arguments, never pasted into the script.
+    script = ("on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\n"
+              "end run")
+    subprocess.run(["osascript", "-e", script, title, text], timeout=10, check=False,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def check_restarted_without_us(profile: str):
+    """macOS: Slack's updater relaunches Slack without our flags. Say so."""
+    time.sleep(20)
+    others = [a for a in mac_slack_processes() if f"--user-data-dir={profile}" not in a]
+    if others:
+        log.warning("Slack is running again without translation (probably after an update)")
+        mac_notify("Slack translation is off",
+                   "Slack restarted without translation, probably after an update. "
+                   "Quit Slack (\u2318Q) and open \u201cSlack Translate\u201d.")
+
+
 def forward_to_running_slack(cfg, urls: list[str]):
     """Hand slack:// links (or just focus) to the running Slack and return."""
     cmd = [*cfg["slack_command"], f"--user-data-dir={profile_dir(cfg)}", *urls]
     subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=60, check=False)
+
+
+def dup_above(fd: int, low: int) -> int:
+    """Duplicate fd to a close-on-exec fd numbered at least low."""
+    if hasattr(fcntl, "F_DUPFD_CLOEXEC"):
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, low)
+    new = fcntl.fcntl(fd, fcntl.F_DUPFD, low)
+    os.set_inheritable(new, False)
+    return new
 
 
 def launch_slack_with_pipe(cfg, urls: list[str]):
@@ -525,8 +625,8 @@ def launch_slack_with_pipe(cfg, urls: list[str]):
     to_slack_r, to_slack_w = os.pipe()
     from_slack_r, from_slack_w = os.pipe()
     # Move Slack's ends above 10 so dup2 onto 3/4 can't clobber them.
-    child_in = fcntl.fcntl(to_slack_r, fcntl.F_DUPFD_CLOEXEC, 10)
-    child_out = fcntl.fcntl(from_slack_w, fcntl.F_DUPFD_CLOEXEC, 10)
+    child_in = dup_above(to_slack_r, 10)
+    child_out = dup_above(from_slack_w, 10)
     os.close(to_slack_r)
     os.close(from_slack_w)
 
@@ -574,6 +674,8 @@ async def run_pipe(cfg, proc, read_fd, write_fd):
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+    if IS_MAC:
+        await asyncio.to_thread(check_restarted_without_us, profile_dir(cfg))
 
 
 async def run_port(cfg):
@@ -615,46 +717,88 @@ async def run_port(cfg):
             await asyncio.sleep(3)
 
 
-def load_config(path: Path) -> dict:
+DIRECTIONS = {"ru-en": ("ru", "en"), "en-ru": ("en", "ru")}
+
+
+def default_slack() -> tuple[list[str], str]:
+    """How to start Slack on this machine, and the profile folder to use."""
+    if IS_MAC:
+        # The binary itself, not `open`: Slack must inherit the pipe fds.
+        return ([f"{MAC_SLACK_APP}/Contents/MacOS/Slack"],
+                "~/Library/Application Support/Slack-translate")
+    native = shutil.which("slack")
+    flatpak = shutil.which("flatpak") and subprocess.run(
+        ["flatpak", "info", "com.slack.Slack"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+    if native and not flatpak:
+        return [native], "~/.config/Slack-translate"
+    return (["flatpak", "run", "com.slack.Slack"],
+            "~/.var/app/com.slack.Slack/config/Slack-translate")
+
+
+def load_config(paths: list[Path]) -> dict:
+    """Defaults, then each existing file in paths, later files winning."""
     cfg = {
-        "slack_command": ["flatpak", "run", "com.slack.Slack"],
-        "profile_dir": "~/.var/app/com.slack.Slack/config/Slack-translate",
-        "port": 9222, "source": "ru", "target": "en", "backend": "google",
-        "label": "[EN]", "position": "above",
+        "port": 9222, "direction": "ru-en", "backend": "google", "fallback": "",
+        "label": "", "position": "above",
         "collapse_original": True, "translate_code": True,
         "disk_cache": False, "disk_cache_path": "~/.cache/slack-translate/cache.sqlite",
         "disk_cache_max_mb": 1024, "skip_channels": [], "max_concurrency": 2,
         "toggle_key": {"ctrl": True, "alt": True, "shift": False, "key": "t"},
     }
-    if path.exists():
-        cfg.update(tomllib.loads(path.read_text()))
+    for path in paths:
+        if path.exists():
+            cfg.update(tomllib.loads(path.read_text()))
     if cfg["backend"] not in BACKENDS:
         raise SystemExit(f"unknown backend {cfg['backend']!r}; have: {', '.join(BACKENDS)}")
+    if cfg["fallback"] and cfg["fallback"] not in BACKENDS:
+        raise SystemExit(f"unknown fallback {cfg['fallback']!r}; have: {', '.join(BACKENDS)}")
+    if cfg["direction"] not in DIRECTIONS:
+        raise SystemExit(f"unknown direction {cfg['direction']!r}; have: {', '.join(DIRECTIONS)}")
+    cfg["source"], cfg["target"] = DIRECTIONS[cfg["direction"]]
+    cfg["label"] = cfg["label"] or f"[{cfg['target'].upper()}]"
+    if "slack_command" not in cfg or "profile_dir" not in cfg:
+        command, profile = default_slack()
+        cfg.setdefault("slack_command", command)
+        cfg.setdefault("profile_dir", profile)
     return cfg
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Start Slack with Russian messages translated to English. "
-        "If Slack is already running, pass any slack:// links to it and exit."
+        description="Start Slack with messages translated (Russian to English, or "
+        "English to Russian). If Slack is already running, pass any slack:// links "
+        "to it and exit."
     )
     ap.add_argument("urls", nargs="*", help="slack:// links to open")
-    ap.add_argument("-c", "--config", type=Path, default=HERE / "config.toml")
+    ap.add_argument(
+        "-c", "--config", type=Path, default=USER_CONFIG / "config.toml",
+        help="your settings, read on top of config.toml next to this script "
+        "(default: %(default)s)",
+    )
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--log-file", type=Path, help="log here (rotated) instead of to stderr")
     ap.add_argument(
         "--debug-port", action="store_true",
         help="development: use the debug port from config instead of a pipe, so the "
         "translator can be restarted without restarting Slack. Any local program "
         "can control Slack while the port is open.",
     )
-    args = ap.parse_args()
+    # macOS before 10.9 adds a -psn_… argument when started from Finder.
+    args = ap.parse_args([a for a in sys.argv[1:] if not a.startswith("-psn_")])
+    handlers = None
+    if args.log_file:
+        args.log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers = [logging.handlers.RotatingFileHandler(
+            args.log_file, maxBytes=1_000_000, backupCount=1, encoding="utf-8")]
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("websockets").setLevel(logging.WARNING)
-    cfg = load_config(args.config)
+    cfg = load_config([HERE / "config.toml", args.config])
     try:
         if args.debug_port:
             asyncio.run(run_port(cfg))

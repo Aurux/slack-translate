@@ -1,0 +1,4 @@
+# Installed by install.sh into a private Python (.venv). Pinned to the
+# versions this was tested with.
+httpx==0.28.1
+websockets==15.0.1
