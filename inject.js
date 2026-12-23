@@ -1,4 +1,5 @@
-// Injected into the Slack page over CDP. Finds Russian message text, asks the
+// Injected into the Slack page over CDP. Finds message text in the source
+// language (Russian or English, per config.sourceScript), asks the
 // Python side to translate it (via the __translate binding), and shows the
 // result in a separate element under the original. Never edits Slack's own
 // nodes and never touches the message composer.
@@ -34,6 +35,18 @@
   const MARK = "data-st-translation"; // on every element we insert
   const HIDDEN = "data-st-hidden"; // on Slack message text we have hidden
   const CYRILLIC = /[\u0400-\u04FF]/;
+  const CYRILLIC_ALL = /[\u0400-\u04FF]/g;
+  const LATIN_ALL = /[A-Za-z]/g;
+
+  // Does text need translating? Russian source: any Cyrillic at all. English
+  // source: at least three Latin letters (so "ok" is left alone), and more
+  // Latin than Cyrillic (so Russian with an English word or two is too).
+  function needsTranslation(text) {
+    if (CONFIG.sourceScript !== "latin") return CYRILLIC.test(text);
+    const latin = (text.match(LATIN_ALL) || []).length;
+    const cyrillic = (text.match(CYRILLIC_ALL) || []).length;
+    return latin >= 3 && latin > cyrillic;
+  }
 
   // Already injected (the Python side reconnected or was updated): remove the
   // old copy, including its translations, and start fresh.
@@ -55,9 +68,9 @@
   }
 
   // Text of a message with the "keep" parts replaced by ⟦n⟧ placeholders.
-  // Code (blocks or inline) that contains Cyrillic is translated on its own,
+  // Code (blocks or inline) in the source language is translated on its own,
   // as a separate text, when config.translateCode is on: people often quote
-  // prose in code blocks. Returns null if there is nothing Russian.
+  // prose in code blocks. Returns null if there is nothing to translate.
   //   prose:  the message text with placeholders
   //   kept:   [{node, text}], text set when that code is to be translated
   //   texts:  every text that needs a translation (prose and/or code)
@@ -76,7 +89,7 @@
       let text = null;
       if (config.translateCode && n.matches("pre, code")) {
         const t = textWithBreaks(n).trim();
-        if (CYRILLIC.test(t)) text = t;
+        if (needsTranslation(t)) text = t;
       }
       kept.push({ node: n, text });
       const isBlock = n.tagName === "PRE";
@@ -84,12 +97,12 @@
     });
     // innerText keeps line breaks; the clone is detached, so walk it instead.
     const prose = textWithBreaks(clone).replace(/\n{3,}/g, "\n\n").trim();
-    const proseRussian = CYRILLIC.test(prose.replace(/\u27E6\d+\u27E7/g, ""));
+    const proseNeeds = needsTranslation(prose.replace(/\u27E6\d+\u27E7/g, ""));
     const texts = [];
-    if (proseRussian) texts.push(prose);
+    if (proseNeeds) texts.push(prose);
     kept.forEach((k) => { if (k.text) texts.push(k.text); });
     if (!texts.length) return null;
-    return { prose, proseRussian, kept, texts, key: [prose, ...texts].join("\u241E") };
+    return { prose, proseNeeds, kept, texts, key: [prose, ...texts].join("\u241E") };
   }
 
   function textWithBreaks(node) {
@@ -174,7 +187,7 @@
     t.tabIndex = 0;
     t.style.cssText = "display:inline-block;margin-left:8px;cursor:pointer;opacity:.6;" +
       "font-size:12px;white-space:nowrap;user-select:none;";
-    const label = () => { t.textContent = expanded.has(src) ? "hide original \u25BE" : "show original \u25B8"; };
+    const label = () => { t.textContent = expanded.has(src) ? config.text.hideOriginal : config.text.showOriginal; };
     label();
     const toggle = (e) => {
       e.preventDefault();
@@ -190,17 +203,19 @@
     return t;
   }
 
-  // Every text of ex has a cached result. Shows the first error, if any.
+  // Every text of ex has a cached result. If any part failed, show nothing:
+  // the original stays as it is (the reason is in the translator's log) and
+  // the translation is retried later.
   function render(el, ex) {
     const src = ex.key;
-    const failed = ex.texts.map((t) => cache.get(t)).find((r) => r.error);
-    const result = failed || { text: ex.proseRussian ? cache.get(ex.prose).text : ex.prose };
     const old = existingFor(el);
     if (old) old.remove();
+    if (ex.texts.some((t) => cache.get(t).error)) return;
+    const result = { text: ex.proseNeeds ? cache.get(ex.prose).text : ex.prose };
     const box = document.createElement("div");
     box.setAttribute(MARK, "");
     box.dataset.stSrc = src;
-    box.dataset.stOk = result.error ? "0" : "1";
+    box.dataset.stOk = "1";
     // Borrow Slack's own text classes so the translation reads like a message.
     box.className = el.className;
     box.style.cssText = "white-space:pre-wrap;" + (visible ? "" : "display:none;");
@@ -213,16 +228,8 @@
       "color:rgba(29,155,209,1);background:rgba(29,155,209,.12);";
     label.textContent = config.label;
     section.appendChild(label);
-    if (result.error) {
-      const msg = document.createElement("span");
-      msg.textContent = "translation failed";
-      msg.style.cssText = "font-style:italic;opacity:.6;";
-      msg.title = result.error;
-      section.appendChild(msg);
-    } else {
-      section.appendChild(restore(result.text, ex.kept));
-      if (config.collapseOriginal) section.appendChild(makeToggle(box, src));
-    }
+    section.appendChild(restore(result.text, ex.kept));
+    if (config.collapseOriginal) section.appendChild(makeToggle(box, src));
     box.appendChild(section);
     if (config.position === "below") el.after(box);
     else el.before(box);
@@ -232,19 +239,31 @@
     if (!config.enabled) return;
     if (config.skipChannels.includes(currentChannelId())) return;
     document.querySelectorAll(SEL.messageText).forEach((el) => {
-      if (el.closest(SEL.composer) || el.closest("[" + MARK + "]")) return;
-      const ex = extract(el);
-      const old = existingFor(el);
-      if (!ex) { if (old) old.remove(); applyOriginal(el); return; }
-      const done = ex.texts.every(cached);
-      if (old && old.dataset.stSrc === ex.key && done) { applyOriginal(el); return; } // up to date
-      if (done) { render(el, ex); applyOriginal(el); return; }
-      // New, or edited: drop any stale translation and show the original
-      // until all parts are translated.
-      if (old) old.remove();
-      applyOriginal(el);
-      ex.texts.forEach((t) => { if (!cached(t)) request(t); });
+      try {
+        scanOne(el);
+      } catch (e) {
+        // A bug here (or a Slack change) must never leave a message hidden.
+        try { const old = existingFor(el); if (old) old.remove(); } catch (_) {}
+        el.style.display = "";
+        el.removeAttribute(HIDDEN);
+        console.warn("slack-translate:", e);
+      }
     });
+  }
+
+  function scanOne(el) {
+    if (el.closest(SEL.composer) || el.closest("[" + MARK + "]")) return;
+    const ex = extract(el);
+    const old = existingFor(el);
+    if (!ex) { if (old) old.remove(); applyOriginal(el); return; }
+    const done = ex.texts.every(cached);
+    if (old && old.dataset.stSrc === ex.key && done) { applyOriginal(el); return; } // up to date
+    if (done) { render(el, ex); applyOriginal(el); return; }
+    // New, or edited: drop any stale translation and show the original
+    // until all parts are translated.
+    if (old) old.remove();
+    applyOriginal(el);
+    ex.texts.forEach((t) => { if (!cached(t)) request(t); });
   }
 
   // Is there a usable result for text? Failed results expire, to be retried.
@@ -317,7 +336,10 @@
   function onKey(e) {
     const k = config.toggleKey; // e.g. {ctrl:true, alt:true, key:"t"}
     if (e.ctrlKey === !!k.ctrl && e.altKey === !!k.alt && e.shiftKey === !!k.shift &&
-        e.metaKey === !!k.meta && e.key.toLowerCase() === k.key.toLowerCase()) {
+        e.metaKey === !!k.meta && (e.key.toLowerCase() === k.key.toLowerCase() ||
+        // macOS: Option changes the character (Option+T types "†"), so also
+        // match the physical key.
+        e.code === "Key" + k.key.toUpperCase())) {
       e.preventDefault();
       setVisible(!visible);
     }

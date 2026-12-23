@@ -1,43 +1,54 @@
-# slack-translate configuration
+# slack-translate defaults. Don't edit this file: install.sh replaces it on
+# every update. Put your own settings in ~/.config/slack-translate/config.toml
+# (install.sh writes your direction there); any key from here can go there.
 
-# How to start Slack, and the separate profile it uses. Slack refuses
-# debugging on its default profile, so this one needs its own sign-in.
-slack_command = ["flatpak", "run", "com.slack.Slack"]
-profile_dir = "~/.var/app/com.slack.Slack/config/Slack-translate"
+# "ru-en": Russian messages shown in English.
+# "en-ru": English messages shown in Russian.
+direction = "ru-en"
+
+# How to start Slack, and the separate profile it uses (Slack refuses
+# debugging on its default profile, so this one needs its own sign-in).
+# Found automatically: Slack.app on macOS, the Flathub Slack or a `slack`
+# on PATH on Linux. Set both to override, e.g.:
+# slack_command = ["flatpak", "run", "com.slack.Slack"]
+# profile_dir = "~/.var/app/com.slack.Slack/config/Slack-translate"
 
 # Only used with --debug-port (development). Always bound to 127.0.0.1.
 port = 9222
-
-source = "ru"
-target = "en"
 
 # "deepl": DeepL API, key from the DEEPL_AUTH_KEY environment variable
 #          (for the service: ~/.config/slack-translate/env).
 # "google": unofficial translate.googleapis.com endpoint, no key, but Google
 #          blocks it for "unusual traffic" after bursts of requests.
-# Message text containing Cyrillic is sent to whichever you choose.
+# The text of every message that needs translating is sent to it.
 backend = "deepl"
 
-# Shown in front of every translation.
-label = "[EN]"
+# Used instead while the backend's monthly quota is used up (DeepL Free: 500,000
+# characters a month); the backend is tried again every hour. "" to turn off:
+# messages then stay untranslated until the quota resets.
+fallback = "google"
+
+# Shown in front of every translation. Empty: the target language, "[EN]" or "[RU]".
+label = ""
 
 # "above" (translation first, original under it) or "below".
 position = "above"
 
-# Hide the Russian original behind a "show original" toggle in each
+# Hide the original behind a "show original" toggle in each
 # translation. Failed translations always show the original.
 collapse_original = true
 
-# Translate code blocks and inline code that contain Cyrillic (people often
-# quote prose in them). They keep their code styling. Code without Cyrillic is
+# Translate code blocks and inline code that contain Russian (people often
+# quote prose in them). They keep their code styling. Code without Russian is
 # never translated. Set to false if you share real code with Russian comments.
+# Only applies to "ru-en": with "en-ru" code is never translated.
 translate_code = true
 
 # Channel IDs to leave untranslated (the C…/D…/G… part of the channel URL).
 skip_channels = []
 
 # Keep translations on disk so Slack restarts don't use API characters again.
-# Stores the English translations (not the Russian originals) in a file only
+# Stores the translations (not the originals) in a file only
 # you can read. Least recently used entries are dropped past the size limit.
 disk_cache = true
 disk_cache_path = "~/.cache/slack-translate/cache.sqlite"
