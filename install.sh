@@ -5,8 +5,9 @@
 #   ./install.sh --uninstall   remove it
 #
 # Installs into ~/.local/share/slack-translate with its own Python (via uv),
-# asks for your DeepL key and which way to translate, and makes Slack start
-# through the translator. Runs on the bash 3.2 that ships with macOS.
+# asks which way to translate and where (a local model through Ollama, your
+# organisation's LLM server, or DeepL), and makes Slack start through the
+# translator. Runs on the bash 3.2 that ships with macOS.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd -P)"
@@ -69,7 +70,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     command -v update-desktop-database >/dev/null && update-desktop-database "$LINUX_APPS" 2>/dev/null || true
   fi
   rm -rf "$DEST"
-  if ask "Also delete your settings, DeepL key and translation cache?" n; then
+  if ask "Also delete your settings, API keys and translation cache?" n; then
     rm -rf "$CONF" "$HOME/.cache/slack-translate"
   fi
   if [ "$OS" = Darwin ]; then prof="$HOME/Library/Application Support/Slack-translate"
@@ -79,6 +80,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     rm -rf "$prof"
   fi
   step "Done. Quit Slack and start it as usual: it runs without translation now."
+  say "Ollama and its models, if you installed them, are left as they are."
   exit 0
 fi
 
@@ -135,64 +137,216 @@ mkdir -p "$CONF"
 chmod 700 "$CONF"
 umask 077
 
+# A setting chosen before (install.toml, or config.toml from older installs).
+setting() {
+  "$PY" - "$1" "$CONF/install.toml" "$CONF/config.toml" <<'PYEOF' 2>/dev/null || true
+import sys, tomllib
+for path in sys.argv[2:]:
+    try:
+        d = tomllib.load(open(path, "rb"))
+    except (OSError, ValueError):
+        continue
+    for k in sys.argv[1].split("."):
+        d = d.get(k) if isinstance(d, dict) else None
+    if isinstance(d, str):
+        print(d)
+        break
+PYEOF
+}
+# A key saved before in env, or nothing.
+saved_key() {
+  [ -f "$CONF/env" ] || return 0
+  sed -n "s/^$1=//p" "$CONF/env" | head -n1
+}
+is_local() { case "$1" in http://127.0.0.1*|http://localhost*) return 0 ;; *) return 1 ;; esac; }
+# TOML strings: refuse anything that would need escaping.
+plain() { case "$1" in *\"*|*\\*|"") return 1 ;; *) return 0 ;; esac; }
+
 step "Which way should messages be translated?"
-current=""
-[ -f "$CONF/config.toml" ] && current="$(sed -n 's/^direction *= *"\(.*\)".*/\1/p' "$CONF/config.toml" | head -n1)"
+current="$(setting direction)"
 say "  1) Russian messages shown in English"
 say "  2) English messages shown in Russian"
 default=1; [ "$current" = en-ru ] && default=2
 read -r -p "Choose 1 or 2 [$default]: " choice </dev/tty || choice=""
 case "${choice:-$default}" in 2) direction=en-ru ;; *) direction=ru-en ;; esac
-if [ -f "$CONF/config.toml" ]; then
-  grep -v '^direction *=' "$CONF/config.toml" > "$CONF/config.toml.new" || true
-else
-  printf '%s\n' "# Your slack-translate settings. Any key from" \
-    "# $DEST/config.toml can go here. Restart Slack after changes." > "$CONF/config.toml.new"
-fi
-printf 'direction = "%s"\n' "$direction" >> "$CONF/config.toml.new"
-mv "$CONF/config.toml.new" "$CONF/config.toml"
-say "Saved: $direction"
 
-step "DeepL API key"
-# Check a key against DeepL. The key goes to curl on stdin, never as an argument.
-check_key() {
-  local host=api.deepl.com out code
-  case "$1" in *:fx) host=api-free.deepl.com ;; esac
-  out="$(printf 'Authorization: DeepL-Auth-Key %s\n' "$1" |
-    curl -sS -m 15 -w '\n%{http_code}' -H @- "https://$host/v2/usage" 2>/dev/null)" || return 2
-  code="$(printf '%s' "$out" | tail -n1)"
+step "Where should messages be translated?"
+say "  1) On this computer, by a local model (Ollama). Nothing leaves your computer."
+say "  2) On your organisation's LLM server (an OpenAI-compatible URL)."
+say "  3) DeepL API: only a paid plan your organisation has approved."
+cur_backend="$(setting backend)"; cur_url="$(setting llm.url)"; cur_model="$(setting llm.model)"
+default=1
+[ "$cur_backend" = deepl ] && default=3
+if [ "$cur_backend" = llm ] && [ -n "$cur_url" ] && ! is_local "$cur_url"; then default=2; fi
+read -r -p "Choose 1, 2 or 3 [$default]: " choice </dev/tty || choice=""
+case "${choice:-$default}" in 2) service=org ;; 3) service=deepl ;; *) service=local ;; esac
+
+llm_url=""; llm_model=""; deepl_key=""; llm_key=""
+if [ "$service" = local ]; then
+  backend=llm
+  OLLAMA=http://127.0.0.1:11434
+  llm_url="$OLLAMA/v1"
+  if [ "$OS" = Darwin ]; then mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+  else mem_gb=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo); fi
+  # gemma3:12b translates well but needs ~8 GB of memory free while it works.
+  llm_model=gemma3:12b; size="about 8 GB"
+  if [ "$mem_gb" -lt 16 ]; then llm_model=gemma3:4b; size="about 3 GB"; fi
+  if [ "$cur_backend" = llm ] && is_local "${cur_url:-x}" && [ -n "$cur_model" ]; then
+    llm_model="$cur_model"; size=""
+  fi
+  say "Model: $llm_model (this computer has ${mem_gb} GB of memory)."
+  while ! curl -s -m 3 "$OLLAMA/api/version" >/dev/null 2>&1; do
+    say ""
+    say "Ollama isn't running. It runs the model on this computer."
+    if [ "$OS" = Darwin ]; then
+      say "Install it from https://ollama.com/download and open it once: it then"
+      say "stays in the menu bar and starts at login."
+    else
+      say "Install it from https://ollama.com/download/linux and start it."
+    fi
+    read -r -p "Press Enter once Ollama is running (or type s to skip for now): " reply </dev/tty || reply=s
+    case "$reply" in [Ss]*) break ;; esac
+  done
+  if curl -s -m 3 "$OLLAMA/api/version" >/dev/null 2>&1; then
+    if curl -s -m 10 "$OLLAMA/api/tags" | "$PY" -c '
+import json, sys
+names = {m["name"] for m in json.load(sys.stdin).get("models", [])}
+sys.exit(0 if sys.argv[1] in names else 1)' "$llm_model"; then
+      say "Ollama has $llm_model already."
+    else
+      say "Downloading $llm_model${size:+ ($size, once)}..."
+      "$PY" - "$OLLAMA" "$llm_model" <<'PYEOF' || die "the model did not download"
+import json, sys, httpx
+url, model = sys.argv[1], sys.argv[2]
+last = ""
+with httpx.stream("POST", url + "/api/pull", json={"model": model}, timeout=None) as r:
+    for line in r.iter_lines():
+        if not line:
+            continue
+        d = json.loads(line)
+        if "error" in d:
+            sys.exit("Ollama: " + d["error"])
+        status = d.get("status", "")[:32]
+        pct = f" {d.get('completed', 0) * 100 // d['total']:3d}%" if d.get("total") else ""
+        msg = f"\r  {status:32}{pct}"
+        if msg != last:
+            print(msg, end="", flush=True)
+            last = msg
+print()
+PYEOF
+    fi
+  else
+    say "Skipped. Until Ollama runs and has $llm_model, messages show untranslated."
+    say "Afterwards: ollama pull $llm_model"
+  fi
+
+elif [ "$service" = org ]; then
+  backend=llm
+  [ -n "$cur_url" ] && is_local "$cur_url" && cur_url=""
+  while :; do
+    read -r -p "Server URL, usually ending in /v1${cur_url:+ [$cur_url]}: " llm_url </dev/tty || llm_url=""
+    llm_url="${llm_url:-$cur_url}"; llm_url="${llm_url%/}"
+    plain "$llm_url" && break
+    say "Enter the URL your LLM team gave you, e.g. https://llm.example.internal/v1"
+  done
+  while :; do
+    read -r -p "Model name${cur_model:+ [$cur_model]}: " llm_model </dev/tty || llm_model=""
+    llm_model="${llm_model:-$cur_model}"
+    plain "$llm_model" && break
+  done
+  llm_key="$(saved_key LLM_API_KEY)"
+  if [ -n "$llm_key" ] && ask "Keep the API key you saved before?" y; then :
+  elif ask "Does the server need an API key?" n; then
+    read -r -s -p "Paste the API key (it won't show): " llm_key </dev/tty || llm_key=""
+    echo
+    llm_key="$(printf '%s' "$llm_key" | tr -d '[:space:]')"
+  else
+    llm_key=""
+  fi
+  # Check the server answers. The key goes to curl on stdin, never as an argument.
+  code="$( { [ -n "$llm_key" ] && printf 'Authorization: Bearer %s\n' "$llm_key"; true; } |
+    curl -s -m 15 -o /dev/null -w '%{http_code}' -H @- "$llm_url/models" 2>/dev/null)" || code=000
   case "$code" in
-    200) printf '%s' "$out" | sed '$d' | "$PY" -c 'import json, sys
-d = json.load(sys.stdin)
-print("Key works. Used {:,} of {:,} characters this month.".format(
-    d["character_count"], d["character_limit"]))' || true
-         return 0 ;;
-    401|403) return 1 ;;
-    *) return 2 ;;
+    200) say "The server answers." ;;
+    401|403) say "The server rejected the API key: check it, then run this again." ;;
+    *) say "Couldn't check the server (HTTP $code). Saved anyway; check the URL if nothing translates." ;;
   esac
-}
-key=""
-if [ -f "$CONF/env" ]; then
-  key="$(sed -n 's/^DEEPL_AUTH_KEY=//p' "$CONF/env" | head -n1)"
-  if [ -n "$key" ] && ! ask "Keep the DeepL key you saved before?" y; then key=""; fi
+
+else
+  backend=deepl
+  # Check a key against DeepL. The key goes to curl on stdin, never as an argument.
+  check_key() {
+    local host=api.deepl.com out code
+    case "$1" in *:fx) host=api-free.deepl.com ;; esac
+    out="$(printf 'Authorization: DeepL-Auth-Key %s\n' "$1" |
+      curl -sS -m 15 -w '\n%{http_code}' -H @- "https://$host/v2/usage" 2>/dev/null)" || return 2
+    code="$(printf '%s' "$out" | tail -n1)"
+    case "$code" in
+      200) return 0 ;;
+      401|403) return 1 ;;
+      *) return 2 ;;
+    esac
+  }
+  deepl_key="$(saved_key DEEPL_AUTH_KEY)"
+  if [ -n "$deepl_key" ] && ! ask "Keep the DeepL key you saved before?" y; then deepl_key=""; fi
+  while [ -z "$deepl_key" ]; do
+    say "Use a key from your organisation's DeepL API Pro account."
+    read -r -s -p "Paste the DeepL key (it won't show): " deepl_key </dev/tty || deepl_key=""
+    echo
+    deepl_key="$(printf '%s' "$deepl_key" | tr -d '[:space:]')"
+    [ -z "$deepl_key" ] && continue
+    if check_key "$deepl_key"; then say "Key works."
+    elif [ $? -eq 1 ]; then say "DeepL rejected that key. Try again."; deepl_key=""
+    else say "Couldn't reach DeepL to check the key; saving it anyway."
+    fi
+  done
+  case "$deepl_key" in *:fx)
+    say "Note: that's a DeepL API Free key. Free plans must not be used for"
+    say "confidential messages."
+  esac
 fi
-while [ -z "$key" ]; do
-  say "Get a free key at https://www.deepl.com/pro-api (DeepL API Free), then"
-  say "copy it from https://www.deepl.com/your-account/keys"
-  read -r -s -p "Paste your DeepL key (it won't show): " key </dev/tty || key=""
-  echo
-  key="$(printf '%s' "$key" | tr -d '[:space:]')"
-  [ -z "$key" ] && continue
-  if check_key "$key"; then :
-  elif [ $? -eq 1 ]; then say "DeepL rejected that key. Try again."; key=""
-  else say "Couldn't reach DeepL to check the key; saving it anyway."
+
+# Save the choices. install.toml is ours and rewritten every time; config.toml
+# belongs to the user.
+{
+  say "# Written by install.sh from your answers, and rewritten each time it runs."
+  say "# Put your own settings in config.toml next to this file instead."
+  say "direction = \"$direction\""
+  say "backend = \"$backend\""
+  say "fallback = \"\""
+  if [ "$backend" = llm ]; then
+    say ""
+    say "[llm]"
+    say "url = \"$llm_url\""
+    say "model = \"$llm_model\""
+    say "api_key_env = \"LLM_API_KEY\""
+  fi
+} > "$CONF/install.toml"
+# Only the key in use is kept.
+{
+  [ -n "$deepl_key" ] && say "DEEPL_AUTH_KEY=$deepl_key"
+  [ -n "$llm_key" ] && say "LLM_API_KEY=$llm_key"
+  true
+} > "$CONF/env"
+chmod 600 "$CONF/install.toml" "$CONF/env"
+[ -s "$CONF/env" ] || rm -f "$CONF/env"
+unset deepl_key llm_key
+# Older versions of this script wrote direction into config.toml, where it
+# would override install.toml.
+if [ -f "$CONF/config.toml" ] && grep -q '^direction *=' "$CONF/config.toml"; then
+  grep -v '^direction *=' "$CONF/config.toml" > "$CONF/config.toml.new" || true
+  mv "$CONF/config.toml.new" "$CONF/config.toml"
+fi
+for k in backend fallback; do
+  if [ -f "$CONF/config.toml" ] && grep -q "^$k *=" "$CONF/config.toml"; then
+    say "Note: $CONF/config.toml sets $k, which overrides what you chose here."
   fi
 done
-printf 'DEEPL_AUTH_KEY=%s\n' "$key" > "$CONF/env"
-chmod 600 "$CONF/env"
-unset key
-say "If your DeepL quota (500,000 characters a month on Free) runs out, Google's"
-say "free translation is used until it resets."
+case "$service" in
+  local) say "Saved: $direction, translated on this computer by $llm_model." ;;
+  org)   say "Saved: $direction, translated by $llm_model at $llm_url." ;;
+  deepl) say "Saved: $direction, translated by DeepL." ;;
+esac
 umask 022
 
 if [ "$OS" = Darwin ]; then
@@ -315,4 +469,4 @@ EOF
   say "Toggle translations: Ctrl+Alt+T.  Log: journalctl --user -t slack-translate"
   say "If you turn on Slack's own \"Launch at login\" setting, run this again."
 fi
-say "Change direction or key later: run $DEST/install.sh again."
+say "Change direction or translation service later: run $DEST/install.sh again."

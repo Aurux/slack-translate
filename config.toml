@@ -1,6 +1,10 @@
 # slack-translate defaults. Don't edit this file: install.sh replaces it on
-# every update. Put your own settings in ~/.config/slack-translate/config.toml
-# (install.sh writes your direction there); any key from here can go there.
+# every update. Settings are read from, later ones winning:
+#   this file
+#   ~/.config/slack-translate/install.toml   what you chose in install.sh
+#                                            (rewritten each time it runs)
+#   ~/.config/slack-translate/config.toml    yours: any key from here
+#                                            (install.sh never touches it)
 
 # "ru-en": Russian messages shown in English.
 # "en-ru": English messages shown in Russian.
@@ -16,17 +20,22 @@ direction = "ru-en"
 # Only used with --debug-port (development). Always bound to 127.0.0.1.
 port = 9222
 
+# Where message text is sent to be translated:
+# "llm":    a language model on an OpenAI-compatible server: Ollama on your
+#          own computer, or your organisation's LLM server. See [llm] below.
+#          Text goes only to that server.
 # "deepl": DeepL API, key from the DEEPL_AUTH_KEY environment variable
-#          (for the service: ~/.config/slack-translate/env).
+#          (in ~/.config/slack-translate/env).
 # "google": unofficial translate.googleapis.com endpoint, no key, but Google
 #          blocks it for "unusual traffic" after bursts of requests.
-# The text of every message that needs translating is sent to it.
-backend = "deepl"
+# Free services (DeepL Free, "google") must not be used for confidential
+# messages: check what your organisation allows.
+backend = "llm"
 
-# Used instead while the backend's monthly quota is used up (DeepL Free: 500,000
-# characters a month); the backend is tried again every hour. "" to turn off:
-# messages then stay untranslated until the quota resets.
-fallback = "google"
+# Used instead while the backend's monthly quota is used up (DeepL only); the
+# backend is tried again every hour. "" (off): messages stay untranslated
+# until the quota resets. "google" would send text to Google's free endpoint.
+fallback = ""
 
 # Shown in front of every translation. Empty: the target language, "[EN]" or "[RU]".
 label = ""
@@ -54,8 +63,8 @@ disk_cache = true
 disk_cache_path = "~/.cache/slack-translate/cache.sqlite"
 disk_cache_max_mb = 1024
 
-# Max translation requests in flight at once.
-max_concurrency = 2
+# Max translation requests in flight at once. 1 suits a model on a laptop.
+max_concurrency = 1
 
 # Show/hide all translations.
 [toggle_key]
@@ -63,3 +72,16 @@ ctrl = true
 alt = true
 shift = false
 key = "t"
+
+# For backend = "llm". An OpenAI-compatible chat API: Ollama, vLLM, llama.cpp
+# server, LM Studio, or your organisation's LLM cluster. The default is
+# Ollama on this computer. gemma3:12b translates Russian/English well and
+# needs about 8 GB of memory; gemma3:4b (about 3 GB) is faster but rougher.
+[llm]
+url = "http://127.0.0.1:11434/v1"
+model = "gemma3:12b"
+# Name of the environment variable holding the server's API key (put it in
+# ~/.config/slack-translate/env). Empty if the server needs none.
+api_key_env = "LLM_API_KEY"
+# Seconds to wait for one translation. Local models on a laptop CPU are slow.
+timeout = 120

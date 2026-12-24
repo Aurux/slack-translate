@@ -19,6 +19,7 @@ import logging
 import logging.handlers
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -115,7 +116,7 @@ class GoogleBackend:
     name = "google"
     URL = "https://translate.googleapis.com/translate_a/single"
 
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, cfg=None):
         self.client = client
 
     async def translate(self, text: str, source: str, target: str) -> str:
@@ -159,7 +160,7 @@ class DeepLBackend:
             )
         return key
 
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, cfg=None):
         self.client = client
         self.key = self.check_key()
         # Free-plan keys end in ":fx" and use a different host.
@@ -192,7 +193,124 @@ class DeepLBackend:
             raise TranslateError("unexpected response format") from e
 
 
-BACKENDS = {"google": GoogleBackend, "deepl": DeepLBackend}
+class LLMBackend:
+    """A language model behind an OpenAI-compatible chat API: Ollama, vLLM,
+    llama.cpp, LM Studio and most self-hosted LLM servers. Run it on your own
+    machine or network and message text never leaves it.
+
+    Settings are in the [llm] table. An API key, if the server needs one, is
+    read from the environment variable named by llm.api_key_env.
+    """
+
+    LANGS = {"ru": "Russian", "en": "English"}
+    MARKER = re.compile(r"\u27E6\s*(\d+)\s*\u27E7")
+    THINK = re.compile(r"<think>.*?</think>", re.S)
+
+    def __init__(self, client: httpx.AsyncClient, cfg=None):
+        llm = (cfg or {}).get("llm", {})
+        self.client = client
+        self.model = llm.get("model") or "gemma3:4b"
+        self.url = (llm.get("url") or "http://127.0.0.1:11434/v1").rstrip("/") + "/chat/completions"
+        self.timeout = float(llm.get("timeout", 120))
+        key_env = llm.get("api_key_env", "")
+        self.key = os.environ.get(key_env, "").strip() if key_env else ""
+        # The model is part of the cache key: a better model's translations
+        # don't get mixed up with an older one's.
+        self.name = f"llm:{self.model}"
+
+    def prompt(self, source: str, target: str) -> str:
+        src, tgt = self.LANGS.get(source, source), self.LANGS.get(target, target)
+        return (
+            f"You translate Slack chat messages from {src} to {tgt}. Reply with the "
+            f"{tgt} translation only: no notes, quotes, explanations or alternatives. "
+            "Keep the tone (casual stays casual). Keep line breaks and bullet "
+            "characters exactly. Do not add emoji. Keep every marker such as "
+            "\u27E60\u27E7 exactly as written: each stands for a link, @mention, code or "
+            "emoji. A marker at the start is the person being addressed: keep it at "
+            "the start. Transliterate names as they are (\u0414\u0438\u043c\u0430 is Dima). "
+            f"Keep code, numbers and anything already in {tgt} unchanged."
+        )
+
+    # One worked example, which models follow better than rules alone.
+    EXAMPLE = {
+        "ru": "\u27E60\u27E7 \u0433\u043b\u044f\u043d\u044c \u27E61\u27E7, \u043f\u043b\u0438\u0437:\n\u2022 \u0442\u0435\u0441\u0442\u044b \u0443\u043f\u0430\u043b\u0438\n\u2022 \u0434\u0435\u043f\u043b\u043e\u0439 \u0436\u0434\u0451\u0442",
+        "en": "\u27E60\u27E7 take a look at \u27E61\u27E7, please:\n\u2022 the tests failed\n\u2022 the deploy is waiting",
+    }
+
+    async def translate(self, text: str, source: str, target: str) -> str:
+        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+        r = await self.client.post(
+            self.url, headers=headers, timeout=self.timeout,
+            json={
+                "model": self.model,
+                "temperature": 0,
+                "stream": False,
+                "messages": [
+                    {"role": "system", "content": self.prompt(source, target)},
+                    *([{"role": "user", "content": self.EXAMPLE[source]},
+                       {"role": "assistant", "content": self.EXAMPLE[target]}]
+                      if source in self.EXAMPLE and target in self.EXAMPLE else []),
+                    {"role": "user", "content": text},
+                ],
+            },
+        )
+        if r.status_code in (429, 503):
+            raise RateLimited("the LLM server is busy")
+        if r.status_code in (401, 403):
+            raise TranslateError("the LLM server rejected the API key")
+        if r.status_code == 404:
+            raise TranslateError(f"the LLM server has no model {self.model!r} (or wrong url)")
+        if r.status_code != 200:
+            raise TranslateError(f"HTTP {r.status_code}")
+        try:
+            out = r.json()["choices"][0]["message"]["content"] or ""
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise TranslateError("unexpected response format") from e
+        out = self.tidy(text, self.THINK.sub("", out))
+        if not out:
+            raise TranslateError("the model returned nothing")
+        return self.fix_markers(text, out)
+
+    BULLET = re.compile(r"^(\s*)(?:[*\-\u2022\u00b7]|\d+[.)])\s+")
+
+    def tidy(self, source: str, out: str) -> str:
+        """Undo the usual model habits: trailing spaces, stray empty bullets,
+        Markdown bullets where the message had Slack's."""
+        lines = [line.rstrip() for line in out.strip().split("\n")]
+        while lines and lines[-1].strip() in ("", "*", "-", "\u2022"):
+            lines.pop()
+        if "\u2022 " in source:
+            lines = [self.BULLET.sub(lambda m: m.group(1) + "\u2022 ", line)
+                     if line.lstrip()[:1] in ("*", "-", "\u2022", "\u00b7") else line
+                     for line in lines]
+        return "\n".join(lines)
+
+    def fix_markers(self, source: str, out: str) -> str:
+        """Models sometimes drop or invent markers. Drop invented ones and add
+        missing ones at the end, so no link or mention is ever lost."""
+        want = self.MARKER.findall(source)
+        seen = []
+        def keep(m):
+            n = m.group(1)
+            if n in want and n not in seen:
+                seen.append(n)
+                return f"\u27E6{n}\u27E7"
+            return ""
+        fixed = self.MARKER.sub(keep, out)
+        if fixed != out:  # something was dropped: close the gap it left
+            fixed = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", fixed)
+        out = fixed
+        missing = [n for n in want if n not in seen]
+        lead = self.MARKER.match(source.lstrip())
+        if lead and lead.group(1) in missing:  # the addressee goes first
+            missing.remove(lead.group(1))
+            out = f"\u27E6{lead.group(1)}\u27E7 " + out.lstrip()
+        if missing:
+            out = out.rstrip() + " " + " ".join(f"\u27E6{n}\u27E7" for n in missing)
+        return out
+
+
+BACKENDS = {"google": GoogleBackend, "deepl": DeepLBackend, "llm": LLMBackend}
 
 
 class Translator:
@@ -225,13 +343,21 @@ class Translator:
         self.inflight: dict[str, asyncio.Future] = {}
 
     def _key(self, backend, text: str) -> str:
-        raw = "\0".join((backend.name, self.source, self.target, text))
+        name = backend if isinstance(backend, str) else backend.name
+        raw = "\0".join((name, self.source, self.target, text))
         return hashlib.sha256(raw.encode()).hexdigest()
 
+    # Read-only: translations these made earlier are still reused after you
+    # switch backend, so the switch doesn't send any message again.
+    EARLIER_BACKENDS = ("deepl", "google")
+
     def _cached(self, text: str) -> str | None:
-        """A translation from the main backend, else from the fallback."""
-        for backend in filter(None, (self.backend, self.fallback)):
-            key = self._key(backend, text)
+        """A translation from the main backend, else the fallback, else one
+        made earlier by another backend."""
+        names = [b.name for b in (self.backend, self.fallback) if b]
+        names += [n for n in self.EARLIER_BACKENDS if n not in names]
+        for name in names:
+            key = self._key(name, text)
             if key in self.cache:
                 self.cache.move_to_end(key)
                 return self.cache[key]
@@ -534,10 +660,10 @@ def build_script(cfg) -> str:
 
 
 def make_translator(cfg, client: httpx.AsyncClient) -> "Translator":
-    backend = BACKENDS[cfg["backend"]](client)
+    backend = BACKENDS[cfg["backend"]](client, cfg)
     fallback = None
     if cfg["fallback"] and cfg["fallback"] != cfg["backend"]:
-        fallback = BACKENDS[cfg["fallback"]](client)
+        fallback = BACKENDS[cfg["fallback"]](client, cfg)
     disk = None
     if cfg["disk_cache"]:
         path = Path(os.path.expanduser(cfg["disk_cache_path"]))
@@ -748,7 +874,12 @@ def load_config(paths: list[Path]) -> dict:
     }
     for path in paths:
         if path.exists():
-            cfg.update(tomllib.loads(path.read_text()))
+            for k, v in tomllib.loads(path.read_text()).items():
+                # Tables ([llm], [toggle_key]) merge key by key.
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k] = {**cfg[k], **v}
+                else:
+                    cfg[k] = v
     if cfg["backend"] not in BACKENDS:
         raise SystemExit(f"unknown backend {cfg['backend']!r}; have: {', '.join(BACKENDS)}")
     if cfg["fallback"] and cfg["fallback"] not in BACKENDS:
@@ -773,7 +904,8 @@ def main():
     ap.add_argument("urls", nargs="*", help="slack:// links to open")
     ap.add_argument(
         "-c", "--config", type=Path, default=USER_CONFIG / "config.toml",
-        help="your settings, read on top of config.toml next to this script "
+        help="your settings, read on top of config.toml next to this script and "
+        "the installer's choices in install.toml beside your settings "
         "(default: %(default)s)",
     )
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -798,7 +930,7 @@ def main():
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("websockets").setLevel(logging.WARNING)
-    cfg = load_config([HERE / "config.toml", args.config])
+    cfg = load_config([HERE / "config.toml", USER_CONFIG / "install.toml", args.config])
     try:
         if args.debug_port:
             asyncio.run(run_port(cfg))
